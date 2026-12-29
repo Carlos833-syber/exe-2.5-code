@@ -1,139 +1,260 @@
-name: Sonic EXE 2.5 - Android
-
+name: APK Android
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+  push:
+    paths: ['.github/workflows/android.yml']
 
 jobs:
-  android:
-    name: Build Android APK
+  apk:
     runs-on: ubuntu-22.04
-
+    timeout-minutes: 150
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Android atualmente precisa de Java 17+
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '11'
 
-      # Android SDK
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
-        run: |
-          sdkmanager "platform-tools"
-          sdkmanager "platforms;android-31"
-          sdkmanager "build-tools;31.0.0"
-          sdkmanager "ndk;21.4.7075529"
-          yes | sdkmanager --licenses || true
-
-      - name: Configure Android environment
-        run: |
-          echo "ANDROID_SDK=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/21.4.7075529" >> "$GITHUB_ENV"
-
-      # Haxe
-      - name: Setup Haxe
-        uses: krdlab/setup-haxe@v1
+      - uses: krdlab/setup-haxe@v1
         with:
-          haxe-version: '4.1.5'
+          haxe-version: 4.3.3
 
-      - name: Setup Haxelib
-        run: |
-          haxelib setup ~/haxelib
-
-      # Bibliotecas utilizadas pelo projeto
-      - name: Install Haxe libraries
-        run: |
-          haxelib install lime 7.9.0
-          haxelib install openfl 9.1.0
-          haxelib install flixel 4.11.0
-          haxelib install flixel-addons 2.10.0
-          haxelib install flixel-ui 2.5.0
-          haxelib install hscript 2.4.0
-          haxelib install linc_luajit
-
-      - name: Select library versions
-        run: |
-          haxelib set lime 7.9.0
-          haxelib set openfl 9.1.0
-          haxelib set flixel 4.11.0
-          haxelib set flixel-addons 2.10.0
-          haxelib set flixel-ui 2.5.0
-          haxelib set hscript 2.4.0
-
-      # Configuração do Lime para Android
-      - name: Setup Lime
-        run: |
-          haxelib run lime setup
-          haxelib run lime setup android
-
-      # Corrige o aviso fps=""
-      - name: Fix Project.xml FPS
-        run: |
-          sed -i 's/fps=""/fps="60"/' Project.xml
-
-      # Mostra as versões para facilitar diagnóstico
-      - name: Check environment
-        run: |
-          echo "===== JAVA ====="
-          java -version
-
-          echo "===== HAXE ====="
-          haxe --version
-
-          echo "===== ANDROID SDK ====="
-          echo "$ANDROID_SDK"
-
-          echo "===== ANDROID NDK ====="
-          echo "$ANDROID_NDK_ROOT"
-
-          echo "===== HAXELIB ====="
-          haxelib list
-
-      # Compilação
-      - name: Build Android APK
-        run: |
-          haxelib run lime build android -release
-
-      # Procura o APK em qualquer pasta
-      - name: Find APK
-        run: |
-          echo "================================"
-          echo "PROCURANDO APK..."
-          echo "================================"
-
-          find . -type f -name "*.apk" -print
-
-          echo "================================"
-          echo "PROCURANDO AAB..."
-          echo "================================"
-
-          find . -type f -name "*.aab" -print
-
-      # Cria uma pasta somente para os arquivos finais
-      - name: Prepare APK
-        run: |
-          mkdir -p android-build
-
-          find . -type f -name "*.apk" -exec cp {} android-build/ \;
-          find . -type f -name "*.aab" -exec cp {} android-build/ \;
-
-          echo "===== ARQUIVOS FINAIS ====="
-          ls -lah android-build
-
-      # Upload para Actions > Artifacts
-      - name: Upload Android build
-        uses: actions/upload-artifact@v4
+      - uses: nttld/setup-ndk@v1
+        id: ndk
         with:
-          name: Sonic-EXE-2.5-Android
-          path: android-build/
-          if-no-files-found: error
-          retention-days: 30
+          ndk-version: r21e
+
+      - name: Bibliotecas do Haxe
+        run: |
+          for lib in "hxcpp 4.3.2" "lime 8.0.2" "openfl 9.2.2" "flixel 4.11.0" "flixel-addons 2.11.0" "flixel-ui 2.4.0" "hscript 2.5.0"; do
+            haxelib --always --quiet install $lib
+            haxelib set $lib
+          done
+          haxelib run lime config ANDROID_SDK "$ANDROID_SDK_ROOT"
+          haxelib run lime config ANDROID_NDK_ROOT "${{ steps.ndk.outputs.ndk-path }}"
+          haxelib run lime config JAVA_HOME "$JAVA_HOME"
+          haxelib run lime config ANDROID_SETUP true
+
+      - name: Adaptar o jogo para Android
+        run: |
+          cat > /tmp/apply.py <<'PYEOF'
+          import pathlib, re
+          S = pathlib.Path('source')
+          def rd(p): return p.read_text(encoding='utf-8', errors='surrogateescape')
+          def wr(p, s):
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(s, encoding='utf-8', errors='surrogateescape')
+          def sub(path, old, new):
+              p = S / path; s = rd(p)
+              if old not in s: raise SystemExit(f'trecho nao encontrado em {path}: {old[:60]}')
+              wr(p, s.replace(old, new, 1))
+
+          for f in list(S.rglob('*.hx')):
+              s = o = rd(f)
+              s = re.sub(r'^([ \t]*)import sys\.FileSystem;', r'\1#if android import compat.FileSystem; #else import sys.FileSystem; #end', s, flags=re.M)
+              s = re.sub(r'^([ \t]*)import sys\.io\.File;', r'\1#if android import compat.File; #else import sys.io.File; #end', s, flags=re.M)
+              if s != o: wr(f, s)
+
+          wr(S/'import.hx', rd(S/'import.hx') + '\n#if android\nimport compat.FileSystem;\nimport compat.File;\nimport Discord.DiscordClient;\n#end\n')
+
+          wr(S/'Discord.hx', '#if desktop\n' + rd(S/'Discord.hx') + '''
+          #else
+          class DiscordClient {
+          	public static function initialize() {}
+          	public static function shutdown() {}
+          	public static function changePresence(details:String, state:Null<String>, ?smallImageKey:String, ?hasStartTimestamp:Bool, ?endTimestamp:Float) {}
+          }
+          #end
+          ''')
+
+          sub('PlayState.hx', "if (FileSystem.exists(Paths.modsJson(songName + '/')) || FileSystem.exists(file))",
+              "if (#if MODS_ALLOWED FileSystem.exists(Paths.modsJson(songName + '/')) || #end FileSystem.exists(file))")
+
+          # Videos (VLC) so existem no Windows: no Android sao pulados
+          wr(S/'MP4Handler.hx', '#if !android\n' + rd(S/'MP4Handler.hx') + '''
+          #else
+          class MP4Handler extends openfl.display.Bitmap {
+          	public var readyCallback:Void->Void;
+          	public var finishCallback:Void->Void;
+          	public var canSkip:Bool = true;
+          	public function new(width:Float = 320, height:Float = 240, autoScale:Bool = true) {
+          		super(new openfl.display.BitmapData(1, 1, true, 0));
+          	}
+          	public function playVideo(path:String, ?repeat:Bool = false, pauseMusic:Bool = false) {
+          		haxe.Timer.delay(function() { if (finishCallback != null) finishCallback(); }, 100);
+          	}
+          	public function pause() {}
+          	public function resume() {}
+          }
+          #end
+          ''')
+          sub('FlxVideo.hx', 'import vlc.VlcBitmap;', '#if desktop\nimport vlc.VlcBitmap;\n#end')
+
+          wr(S/'compat/FileSystem.hx', '''package compat;
+
+          import openfl.utils.Assets;
+
+          class FileSystem {
+          	static var dirs:Map<String, Array<String>>;
+
+          	// "assets/shared/x" vira "shared:assets/shared/x" (biblioteca do OpenFL)
+          	public static function id(p:String):String {
+          		if (Assets.exists(p)) return p;
+          		var parts = p.split('/');
+          		if (parts.length > 2 && parts[0] == 'assets') {
+          			var lib = parts[1] + ':' + p;
+          			if (Assets.exists(lib)) return lib;
+          		}
+          		return null;
+          	}
+
+          	static function index():Map<String, Array<String>> {
+          		if (dirs != null) return dirs;
+          		dirs = new Map();
+          		for (asset in Assets.list()) {
+          			var parts = asset.substr(asset.indexOf(':') + 1).split('/');
+          			for (i in 1...parts.length) {
+          				var dir = parts.slice(0, i).join('/');
+          				if (!dirs.exists(dir)) dirs.set(dir, []);
+          				if (dirs.get(dir).indexOf(parts[i]) < 0) dirs.get(dir).push(parts[i]);
+          			}
+          		}
+          		return dirs;
+          	}
+
+          	static function clean(p:String):String
+          		return StringTools.endsWith(p, '/') ? p.substr(0, p.length - 1) : p;
+
+          	public static function exists(p:String):Bool
+          		return id(p) != null || index().exists(clean(p)) || sys.FileSystem.exists(p);
+
+          	public static function isDirectory(p:String):Bool
+          		return index().exists(clean(p)) || (sys.FileSystem.exists(p) && sys.FileSystem.isDirectory(p));
+
+          	public static function readDirectory(p:String):Array<String> {
+          		var out = index().exists(clean(p)) ? index().get(clean(p)).copy() : [];
+          		if (sys.FileSystem.exists(p) && sys.FileSystem.isDirectory(p))
+          			for (n in sys.FileSystem.readDirectory(p))
+          				if (out.indexOf(n) < 0) out.push(n);
+          		return out;
+          	}
+          }
+          ''')
+          wr(S/'compat/File.hx', '''package compat;
+
+          class File {
+          	public static function getContent(p:String):String {
+          		var id = FileSystem.id(p);
+          		return id != null ? openfl.utils.Assets.getText(id) : sys.io.File.getContent(p);
+          	}
+
+          	public static function saveContent(p:String, c:String):Void
+          		sys.io.File.saveContent(lime.system.System.applicationStorageDirectory + haxe.io.Path.withoutDirectory(p), c);
+          }
+          ''')
+          wr(S/'compat/TouchControls.hx', '''package compat;
+
+          import openfl.Lib;
+          import openfl.display.Sprite;
+          import openfl.events.Event;
+          import openfl.events.KeyboardEvent;
+          import openfl.events.TouchEvent;
+          import openfl.ui.Multitouch;
+          import openfl.ui.MultitouchInputMode;
+
+          /** Botoes de toque que simulam o teclado. */
+          class TouchControls extends Sprite {
+          	var zones:Array<{key:Int, x:Float, y:Float, w:Float, h:Float}> = [];
+          	var fingers:Map<Int, Int> = new Map();
+
+          	public function new() {
+          		super();
+          		mouseEnabled = false;
+          		mouseChildren = false;
+          		addEventListener(Event.ADDED_TO_STAGE, function(_) {
+          			Multitouch.inputMode = MultitouchInputMode.TOUCH_POINT;
+          			draw();
+          			stage.addEventListener(Event.RESIZE, function(_) draw());
+          			stage.addEventListener(TouchEvent.TOUCH_BEGIN, move);
+          			stage.addEventListener(TouchEvent.TOUCH_MOVE, move);
+          			stage.addEventListener(TouchEvent.TOUCH_END, end);
+          		});
+          	}
+
+          	function draw() {
+          		var w = Lib.current.stage.stageWidth, h = Lib.current.stage.stageHeight;
+          		zones = [];
+          		graphics.clear();
+          		// esquerda, baixo, espaco, cima, direita
+          		var keys = [37, 40, 32, 38, 39];
+          		var colors = [0xC24B99, 0x00FFFF, 0xFFFFFF, 0x12FA05, 0xF9393F];
+          		for (i in 0...5) add(keys[i], colors[i], i * w / 5, h * 0.68, w / 5, h * 0.32);
+          		add(27, 0xFF5555, 0, 0, w * 0.1, h * 0.14); // voltar / pausa
+          		add(13, 0x55FF55, w * 0.9, 0, w * 0.1, h * 0.14); // confirmar
+          	}
+
+          	function add(key:Int, color:Int, x:Float, y:Float, w:Float, h:Float) {
+          		zones.push({key: key, x: x, y: y, w: w, h: h});
+          		graphics.beginFill(color, 0.18);
+          		graphics.drawRoundRect(x + 4, y + 4, w - 8, h - 8, 24);
+          		graphics.endFill();
+          	}
+
+          	function hit(x:Float, y:Float):Int {
+          		for (z in zones)
+          			if (x >= z.x && x < z.x + z.w && y >= z.y && y < z.y + z.h) return z.key;
+          		return 0;
+          	}
+
+          	function send(type:String, key:Int)
+          		stage.dispatchEvent(new KeyboardEvent(type, true, false, 0, key));
+
+          	function release(finger:Int) {
+          		if (!fingers.exists(finger)) return;
+          		var key = fingers.get(finger);
+          		fingers.remove(finger);
+          		for (other in fingers) if (other == key) return;
+          		send(KeyboardEvent.KEY_UP, key);
+          	}
+
+          	function move(e:TouchEvent) {
+          		var key = hit(e.stageX, e.stageY);
+          		if (fingers.exists(e.touchPointID) && fingers.get(e.touchPointID) == key) return;
+          		release(e.touchPointID);
+          		if (key == 0) return;
+          		var held = false;
+          		for (other in fingers) if (other == key) held = true;
+          		fingers.set(e.touchPointID, key);
+          		if (!held) send(KeyboardEvent.KEY_DOWN, key);
+          	}
+
+          	function end(e:TouchEvent)
+          		release(e.touchPointID);
+          }
+          ''')
+          p = S/'Main.hx'; s = rd(p)
+          s, n = re.subn(r'^([ \t]*)(addChild\(new FlxGame\(.*\);)', r'\1\2\n\1#if android addChild(new compat.TouchControls()); #end', s, count=1, flags=re.M)
+          if not n: raise SystemExit('Main.hx mudou')
+          wr(p, s)
+          print('Adaptacao aplicada')
+          PYEOF
+          python3 -I /tmp/apply.py
+
+      - name: Compilar
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: haxelib run lime build android -release
+
+      - name: Assinar o APK
+        run: |
+          apk=$(find export -name '*.apk' | head -n 1)
+          tools=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=port
+          "$tools/zipalign" -f 4 "$apk" aligned.apk
+          "$tools/apksigner" sign --ks k.jks --ks-pass pass:android --out SonicExe.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SonicExe-apk
+          path: SonicExe.apk
